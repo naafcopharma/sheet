@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://*.supabase.co wss://*.supabase.co; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Sheet</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312694a'/%3E%3Cpath d='M7 12h18M7 19h18M13 7v18' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="bar">
+  <div class="bar-name">
+    <h1 id="titleText"></h1>
+    <input id="titleInput" type="text" aria-label="Sheet name" maxlength="120" autocomplete="off" hidden>
+    <p id="status" role="status"></p>
+  </div>
+  <div class="bar-actions">
+    <button id="undoBtn" class="btn icon" type="button" aria-label="Undo" title="Undo (Ctrl+Z)" hidden>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4 4 7.5 7.5 11M4.5 7.5H12a4 4 0 0 1 0 8H8"/></svg>
+    </button>
+    <button id="redoBtn" class="btn icon" type="button" aria-label="Redo" title="Redo (Ctrl+Y)" hidden>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4 16 7.5 12.5 11M15.5 7.5H8a4 4 0 0 0 0 8h4"/></svg>
+    </button>
+    <button id="signOutBtn" class="btn quiet" type="button" hidden>Sign out</button>
+    <button id="signInBtn" class="btn quiet" type="button" hidden>Sign in to edit</button>
+    <button id="shareBtn" class="btn primary" type="button" hidden>Copy link</button>
+  </div>
+</header>
+
+<main id="stage">
+  <div id="empty" class="empty" hidden>
+    <h2 id="emptyTitle"></h2>
+    <p id="emptyText"></p>
+    <button id="emptyBtn" class="btn primary" type="button">Add a column</button>
+  </div>
+  <div id="scroller" class="scroller" hidden>
+    <table id="grid" role="grid" aria-labelledby="titleText"></table>
+    <button id="addRowsBtn" class="btn quiet add-rows" type="button">Add 20 rows</button>
+  </div>
+</main>
+
+<div id="picker" class="pop picker" hidden>
+  <div id="pickerList" role="listbox" aria-label="Options"></div>
+  <div id="pickerFoot" class="picker-foot"></div>
+</div>
+<div id="menu" class="pop menu" role="menu" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
+
+<dialog id="columnDialog" aria-labelledby="columnHeading">
+  <form method="dialog" id="columnForm" autocomplete="off">
+    <h2 id="columnHeading"></h2>
+    <label class="field">
+      <span>Column name</span>
+      <input id="columnName" type="text" maxlength="120">
+    </label>
+    <div class="field">
+      <span id="optionsLabel">Dropdown options</span>
+      <div id="optionRows" class="option-rows" role="group" aria-labelledby="optionsLabel"></div>
+      <button id="addOptionBtn" class="btn quiet" type="button">Add option</button>
+      <p class="hint">Press Enter for the next option, or paste a whole list. Click a colour to change it.</p>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit" id="columnSubmit"></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="signInDialog" aria-labelledby="signInHeading">
+  <form method="dialog" id="signInForm">
+    <h2 id="signInHeading">Sign in to edit</h2>
+    <p>Anyone with the link can view the sheet. Editing needs an account.</p>
+    <label class="field">
+      <span>Email</span>
+      <input id="emailInput" type="email" autocomplete="username">
+    </label>
+    <label class="field">
+      <span>Password</span>
+      <input id="passwordInput" type="password" autocomplete="current-password">
+    </label>
+    <p id="signInError" class="error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit" id="signInSubmit">Sign in</button>
+    </div>
+  </form>
+</dialog>
+
+<noscript>This sheet needs JavaScript to run.</noscript>
+<script src="vendor/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
