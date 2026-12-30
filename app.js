@@ -117,12 +117,48 @@
     return s;
   }
   const caret = () => svg('caret', '0 0 10 10', 'M2 3.5 5 6.5 8 3.5');
+  const calendarIcon = () => svg('caret cal', '0 0 14 14', 'M2 3.5h10v8.5H2zM2 6.3h10M4.8 2v2.6M9.2 2v2.6');
 
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => (b % 36).toString(36)).join('');
   const same = (a, b) => a.trim().toLocaleLowerCase() === b.trim().toLocaleLowerCase();
   const findOption = (col, text) => col.options.find((o) => same(o.label, text));
   const nextColor = (count) => COLORS[count % COLORS.length];
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+
+  /* ---------- dates ----------
+     Dates are kept as plain text like "30 Dec 2026", which reads the same everywhere. */
+
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'];
+
+  // "Due date" and "OrderDate" get a calendar; "Update" and "Candidate" don't.
+  const isDateColumn = (name) => /(?<!up|out|candi|man|vali|liqui|consoli|accommo)date/i.test(name);
+  const makeDate = (y, m, d) => new Date(Date.UTC(y, m, d));
+  const today = () => { const n = new Date(); return makeDate(n.getFullYear(), n.getMonth(), n.getDate()); };
+  const formatDate = (d) => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()].slice(0, 3)} ${d.getUTCFullYear()}`;
+  const addDays = (d, n) => makeDate(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + n);
+  function addMonths(d, n) {
+    const last = makeDate(d.getUTCFullYear(), d.getUTCMonth() + n + 1, 0);
+    return makeDate(last.getUTCFullYear(), last.getUTCMonth(), Math.min(d.getUTCDate(), last.getUTCDate()));
+  }
+
+  /** Reads the usual ways of writing a date. Numbers alone are taken as day first. */
+  function parseDate(text) {
+    const t = text.trim().toLowerCase();
+    const monthNo = (word) => MONTHS.findIndex((m) => m.toLowerCase().startsWith(word)) + 1;
+    let y, m, d, x;
+    if ((x = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(t))) [y, m, d] = [+x[1], +x[2], +x[3]];
+    else if ((x = /^(\d{1,2})[-/. ](\d{1,2})[-/. ](\d{4}|\d{2})$/.exec(t))) {
+      [d, m, y] = [+x[1], +x[2], +x[3]];
+      if (m > 12) [d, m] = [m, d];
+    } else if ((x = /^(\d{1,2})(?:st|nd|rd|th)?[-\s]*([a-z]{3,9})\.?(?:[-,\s]+(\d{4}|\d{2}))?$/.exec(t))) [d, m, y] = [+x[1], monthNo(x[2]), +x[3]];
+    else if ((x = /^([a-z]{3,9})\.?\s*(\d{1,2})(?:st|nd|rd|th)?(?:[,\s]+(\d{4}|\d{2}))?$/.exec(t))) [m, d, y] = [monthNo(x[1]), +x[2], +x[3]];
+    else return null;
+    if (!y) y = new Date().getFullYear();
+    if (y < 100) y += 2000;
+    const date = makeDate(y, m - 1, d);
+    return m >= 1 && date.getUTCMonth() === m - 1 && date.getUTCDate() === d ? date : null;
+  }
 
   let toastTimer;
   function toast(message, action) {
@@ -495,10 +531,11 @@
     const col = view.cols[c];
     const value = cellText(r, c);
     const option = value && findOption(col, value);
-    td.classList.toggle('has-list', col.options.length > 0);
+    const isDate = isDateColumn(col.name);
+    td.classList.toggle('has-list', isDate || col.options.length > 0);
     td.replaceChildren(
       el('span', { class: 'val', title: value || null }, option ? chip(option) : value),
-      ...(col.options.length ? [caret()] : []));
+      ...(isDate ? [calendarIcon()] : col.options.length ? [caret()] : []));
   }
 
   function drawCellById(id, highlight) {
@@ -587,14 +624,21 @@
     });
     input.value = typed ?? original;
     td.append(input);
-    editor = { r, c, col, td, input, original, filtering: typed != null, hot: -1, picks: [] };
-    input.addEventListener('input', () => { editor.filtering = true; editor.hot = -1; drawPicker(); });
+    editor = {
+      r, c, col, td, input, original, filtering: typed != null, hot: -1, picks: [],
+      month: parseDate(input.value) || today(), // the month the calendar shows
+      day: null,                                // the day highlighted with the arrow keys
+    };
+    input.addEventListener('input', () => {
+      Object.assign(editor, { filtering: true, hot: -1, day: null, month: parseDate(input.value) || editor.month });
+      drawPicker();
+    });
     input.addEventListener('keydown', onEditorKey);
     input.addEventListener('compositionstart', () => { editor.composing = true; });
     input.addEventListener('compositionend', () => { if (editor) editor.composing = false; });
     drawPicker();
     // On a touch screen the keyboard would cover the list, so it waits for a second tap.
-    const listFirst = typed == null && col.options.length > 0 && matchMedia('(pointer: coarse)').matches;
+    const listFirst = typed == null && (col.options.length > 0 || isDateColumn(col.name)) && matchMedia('(pointer: coarse)').matches;
     if (!listFirst) {
       input.focus({ preventScroll: true });
       if (typed == null) input.select();
@@ -603,13 +647,14 @@
 
   function drawPicker() {
     const { col, input, filtering, original } = editor;
+    const isDate = isDateColumn(col.name);
     const text = input.value.trim();
     const needle = text.toLocaleLowerCase();
     const matches = filtering && needle
       ? col.options.filter((o) => o.label.toLocaleLowerCase().includes(needle))
       : col.options;
     const picks = matches.map((option) => ({ option, run: () => finish(option.label) }));
-    if (filtering && text && !findOption(col, text)) picks.push({ add: text, run: () => addAndPick(text) });
+    if (filtering && text && !findOption(col, text) && (!isDate || col.options.length)) picks.push({ add: text, run: () => addAndPick(text) });
     editor.picks = picks;
 
     $('pickerList').replaceChildren(...picks.map((p, i) => {
@@ -621,15 +666,68 @@
       chosen ? svg('tick', '0 0 14 14', 'M2.5 7.5 5.5 10.5 11.5 3.5') : null);
     }));
 
+    $('calendar').hidden = !isDate;
+    if (isDate) drawCalendar();
+
     const footButton = (label, run) => el('button', { type: 'button', class: 'btn quiet', tabindex: -1, onclick: run }, label);
     $('pickerFoot').replaceChildren(
-      footButton(col.options.length ? 'Edit options' : 'Add options', () => { closeEditor(true); openColumnDialog(col.id); }),
+      ...(isDate ? [footButton('Today', () => finish(formatDate(today())))] : []),
+      ...(isDate && !col.options.length ? [] : [footButton(col.options.length ? 'Edit options' : 'Add options',
+        () => { closeEditor(true); openColumnDialog(col.id); })]),
       ...(original ? [footButton('Clear cell', () => finish(''))] : []));
     placePicker();
     markHot();
   }
 
+  function drawCalendar() {
+    const { month, day, input } = editor;
+    const chosen = parseDate(input.value);
+    const is = (a, b) => Boolean(a && b) && a.getTime() === b.getTime();
+    const turn = (label, path, by) => el('button', {
+      type: 'button', tabindex: -1, 'aria-label': label, title: label,
+      onclick: () => { editor.month = addMonths(editor.month, by); editor.day = null; drawPicker(); },
+    }, svg('', '0 0 14 14', path));
+    const first = makeDate(month.getUTCFullYear(), month.getUTCMonth(), 1);
+    const start = addDays(first, -first.getUTCDay());
+    // Always six weeks, so the calendar doesn't change height between months.
+    const days = Array.from({ length: 42 }, (_, i) => {
+      const date = addDays(start, i);
+      const cls = [date.getUTCMonth() !== first.getUTCMonth() && 'other', is(date, today()) && 'today',
+        is(date, chosen) && 'chosen', is(date, day) && 'hot'].filter(Boolean).join(' ');
+      return el('button', {
+        type: 'button', tabindex: -1, class: cls || null, id: is(date, day) ? 'hot-day' : null,
+        'aria-label': formatDate(date), 'aria-pressed': String(is(date, chosen)), onclick: () => finish(formatDate(date)),
+      }, String(date.getUTCDate()));
+    });
+    $('calendar').replaceChildren(
+      el('div', { class: 'cal-head' },
+        turn('Previous year', 'M7 3 3 7l4 4M11 3 7 7l4 4', -12), turn('Previous month', 'M9 3 5 7l4 4', -1),
+        el('strong', { 'aria-live': 'polite' }, `${MONTHS[first.getUTCMonth()]} ${first.getUTCFullYear()}`),
+        turn('Next month', 'M5 3l4 4-4 4', 1), turn('Next year', 'M3 3l4 4-4 4M7 3l4 4-4 4', 12)),
+      el('div', { class: 'cal-days' },
+        ...['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => el('span', { 'aria-hidden': 'true' }, d)), ...days));
+  }
+
+  /** Arrow keys in a date cell: Down steps into the calendar, then all four move around it. */
+  function onCalendarKey(key) {
+    const { day, input } = editor;
+    let next;
+    if (!day) {
+      if (key !== 'ArrowDown' && key !== 'ArrowUp') return false;
+      next = parseDate(input.value) || today();
+    } else {
+      const days = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[key];
+      const months = { PageUp: -1, PageDown: 1 }[key];
+      if (!days && !months) return false;
+      next = days ? addDays(day, days) : addMonths(day, months);
+    }
+    editor.day = editor.month = next;
+    drawPicker();
+    return true;
+  }
+
   function markHot() {
+    if (editor.day) { editor.input.setAttribute('aria-activedescendant', 'hot-day'); return; }
     const items = [...$('pickerList').children];
     items.forEach((n, i) => n.classList.toggle('hot', i === editor.hot));
     const hot = items[editor.hot];
@@ -640,7 +738,9 @@
   function onEditorKey(e) {
     e.stopPropagation();
     if (e.isComposing) return;
-    const { r, c, picks, hot } = editor;
+    const { r, c, col, picks, hot, day, filtering } = editor;
+    const inCalendar = isDateColumn(col.name) && !(filtering && picks.some((p) => p.option));
+    if (inCalendar && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && onCalendarKey(e.key)) return e.preventDefault();
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!picks.length) return;
@@ -649,7 +749,7 @@
       markHot();
     } else if (e.key === 'Enter' || e.key === 'Tab') {
       e.preventDefault();
-      if (picks[hot]) picks[hot].run(); else closeEditor(true);
+      if (day) finish(formatDate(day)); else if (picks[hot]) picks[hot].run(); else closeEditor(true);
       if (e.key === 'Enter') moveTo(r + (e.shiftKey ? -1 : 1), c);
       else step(r, c, e.shiftKey ? -1 : 1);
     } else if (e.key === 'Escape') {
@@ -834,6 +934,7 @@
     const rows = col ? col.options.map((o) => optionRow({ ...o, original: o.label })) : [];
     if (!rows.length) rows.push(optionRow({ color: COLORS[0] }));
     $('optionRows').replaceChildren(...rows);
+    $('dateHint').hidden = !isDateColumn($('columnName').value);
     $('columnDialog').showModal();
     $('columnName').focus();
     $('columnName').select();
@@ -1067,6 +1168,7 @@
   });
 
   $('columnForm').addEventListener('submit', applyColumnDialog);
+  $('columnName').addEventListener('input', (e) => { $('dateHint').hidden = !isDateColumn(e.target.value); });
   $('columnName').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing && !dialogTarget.id) {
       e.preventDefault();

@@ -2,7 +2,7 @@
 
 A shared online sheet. Each column has its own dropdown options, and every cell
 takes either an option from the list or anything you type. Changes show up live
-for everyone who has the page open.
+for everyone who has the page open. Columns with "date" in their name open a calendar.
 
 - **Viewing:** anyone with the link.
 - **Editing:** only people listed as editors, after signing in.

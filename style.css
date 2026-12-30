@@ -136,6 +136,8 @@ button, input { font: inherit; color: inherit; }
 .col-btn:hover { background: #e5ebe8; }
 .col-btn span, .col-label span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .caret { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; opacity: .55; }
+.cell .caret.cal { width: 14px; height: 14px; margin-top: -7px; stroke-width: 1.2; }
+#grid.editable .cell .caret.cal { opacity: .45; }
 .grip { position: absolute; top: 0; right: -4px; width: 8px; height: 100%; z-index: 1; cursor: col-resize; touch-action: none; }
 .grip:hover, .grip.dragging { background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 5px, transparent 5px); }
 #grid .tail { border-right: 0; background: #f9fbfa; border-bottom-color: transparent; }
@@ -215,6 +217,20 @@ button, input { font: inherit; color: inherit; }
 .opt.hot, .opt:hover { background: #eef3f0; }
 .opt .tick { margin-left: auto; width: 14px; height: 14px; flex: none; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .opt.add { color: var(--accent); font-weight: 500; overflow-wrap: anywhere; }
+#calendar + #pickerList { max-height: 200px; }
+.calendar { width: 262px; padding: 8px 8px 6px; }
+.calendar:not([hidden]) + #pickerList:not(:empty) { border-top: 1px solid var(--line); }
+.calendar button { display: grid; place-items: center; height: 32px; padding: 0; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
+.calendar button:hover { background: #eef3f0; }
+.cal-head { display: grid; grid-template-columns: 28px 28px 1fr 28px 28px; align-items: center; margin-bottom: 4px; text-align: center; }
+.cal-head strong { font-weight: 600; }
+.cal-head svg { width: 14px; height: 14px; fill: none; stroke: var(--ink-soft); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.cal-days { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; font-variant-numeric: tabular-nums; }
+.cal-days span { font-size: 12px; line-height: 24px; color: var(--ink-soft); }
+.calendar .other { color: #7d8984; }
+.calendar .today { box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); font-weight: 600; }
+.calendar .hot { background: var(--accent-wash); box-shadow: inset 0 0 0 2px var(--accent); }
+.calendar .chosen, .calendar .chosen:hover { background: var(--accent); color: #fff; font-weight: 600; }
 .picker-foot { display: flex; justify-content: space-between; gap: 6px; padding: 4px 5px; border-top: 1px solid var(--line); }
 #pickerList:empty + .picker-foot { border-top: 0; }
 .picker-foot .btn { min-height: 30px; padding: 0 8px; font-size: 13px; }
@@ -291,7 +307,7 @@ dialog p { margin: 0 0 12px; }
 .swatch:hover, .drop:hover { background: var(--head); }
 .drop svg { width: 14px; height: 14px; stroke: var(--ink-soft); stroke-width: 1.8; stroke-linecap: round; }
 .hint { font-size: 12.5px; color: var(--ink-soft); }
-.field .hint { margin: 4px 0 0; }
+.field .hint { display: block; margin: 4px 0 0; }
 .error { color: var(--danger); }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 

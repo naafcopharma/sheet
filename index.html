@@ -43,6 +43,7 @@
 </main>
 
 <div id="picker" class="pop picker" hidden>
+  <div id="calendar" class="calendar" role="group" aria-label="Calendar" hidden></div>
   <div id="pickerList" role="listbox" aria-label="Options"></div>
   <div id="pickerFoot" class="picker-foot"></div>
 </div>
@@ -55,6 +56,7 @@
     <label class="field">
       <span>Column name</span>
       <input id="columnName" type="text" maxlength="120">
+      <small id="dateHint" class="hint" role="status" hidden>Cells in this column will open a calendar.</small>
     </label>
     <div class="field">
       <span id="optionsLabel">Dropdown options</span>
