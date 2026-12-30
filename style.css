@@ -210,28 +210,6 @@ button, input { font: inherit; color: inherit; }
 @media (prefers-reduced-motion: reduce) { .cell.fresh { animation: none; } }
 .add-rows { position: sticky; left: 8px; margin: 8px; }
 
-.chip {
-  display: inline-block;
-  max-width: 100%;
-  padding: 1px 8px;
-  border-radius: 5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  vertical-align: middle;
-  line-height: 1.45;
-  background: var(--c-bg);
-  color: var(--c-ink);
-}
-.c-gray   { --c-bg: #e8ebea; --c-ink: #38423d; }
-.c-green  { --c-bg: #d3eedd; --c-ink: #10512f; }
-.c-yellow { --c-bg: #fbeab0; --c-ink: #5e4500; }
-.c-red    { --c-bg: #fbd9d3; --c-ink: #80200f; }
-.c-blue   { --c-bg: #d5e6fb; --c-ink: #123f77; }
-.c-orange { --c-bg: #fde0c4; --c-ink: #743700; }
-.c-teal   { --c-bg: #cdedee; --c-ink: #0b4d52; }
-.c-purple { --c-bg: #e6dcf8; --c-ink: #48288a; }
-
 /* Popups */
 .pop {
   position: fixed;
@@ -245,6 +223,7 @@ button, input { font: inherit; color: inherit; }
 #pickerList { overflow-y: auto; max-height: 264px; padding: 5px; }
 #pickerList:empty { display: none; }
 .opt {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -253,7 +232,6 @@ button, input { font: inherit; color: inherit; }
   border-radius: 5px;
   cursor: pointer;
 }
-.opt .chip { min-width: 0; }
 .opt.hot, .opt:hover { background: #eef3f0; }
 .opt .tick { margin-left: auto; width: 14px; height: 14px; flex: none; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .opt.add { color: var(--accent); font-weight: 500; overflow-wrap: anywhere; }
@@ -366,10 +344,9 @@ dialog p { margin: 0 0 12px; }
 }
 .field input:focus { border-color: var(--accent); outline: 1px solid var(--accent); outline-offset: 0; }
 .option-rows { display: grid; gap: 6px; max-height: 38vh; overflow-y: auto; padding: 2px; margin: -2px -2px 6px; }
-.option-row { display: grid; grid-template-columns: 34px 1fr 34px; gap: 4px; align-items: center; }
-.swatch, .drop { width: 34px; height: 34px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; display: grid; place-items: center; }
-.swatch::before { content: ""; width: 20px; height: 20px; border-radius: 5px; background: var(--c-bg); box-shadow: inset 0 0 0 1.5px var(--c-ink); }
-.swatch:hover, .drop:hover { background: var(--head); }
+.option-row { display: grid; grid-template-columns: 1fr 34px; gap: 4px; align-items: center; }
+.drop { width: 34px; height: 34px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; display: grid; place-items: center; }
+.drop:hover { background: var(--head); }
 .drop svg { width: 14px; height: 14px; stroke: var(--ink-soft); stroke-width: 1.8; stroke-linecap: round; }
 .hint { font-size: 12.5px; color: var(--ink-soft); }
 .field .hint { display: block; margin: 4px 0 0; }

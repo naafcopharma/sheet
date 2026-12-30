@@ -1,7 +1,6 @@
 (() => {
   'use strict';
 
-  const COLORS = ['blue', 'yellow', 'green', 'red', 'purple', 'orange', 'teal', 'gray'];
   const NEW_SHEET_ROWS = 30;
   const MIN_WIDTH = 70;
   const MAX_WIDTH = 800;
@@ -130,7 +129,7 @@
   function cleanOptions(list) {
     return (Array.isArray(list) ? list : [])
       .filter((o) => o && String(o.label ?? '').trim())
-      .map((o) => ({ label: String(o.label), color: COLORS.includes(o.color) ? o.color : 'gray' }));
+      .map((o) => ({ label: String(o.label) }));
   }
 
   /* ---------- small helpers ---------- */
@@ -171,7 +170,6 @@
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => (b % 36).toString(36)).join('');
   const same = (a, b) => a.trim().toLocaleLowerCase() === b.trim().toLocaleLowerCase();
   const findOption = (col, text) => col.options.find((o) => same(o.label, text));
-  const nextColor = (count) => COLORS[count % COLORS.length];
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 
   /* ---------- dates ----------
@@ -764,21 +762,19 @@
   }
 
   const cellAt = (r, c) => $('grid').tBodies[0]?.rows[r]?.cells[c + 1] || null;
-  const chip = (option) => el('span', { class: `chip c-${option.color}` }, option.label);
 
   function drawCell(r, c) {
     const td = cellAt(r, c);
     if (!td || editor?.td === td) return; // a cell being typed in is redrawn when it closes
     const col = view.cols[c];
     const value = cellText(r, c);
-    const option = value && findOption(col, value);
     const isDate = isDateColumn(col.name);
     const look = lookOf(view.rows[r].id, col);
     td.classList.toggle('has-list', isDate || col.options.length > 0);
     td.classList.toggle('wrap', look.wrap);
     td.classList.toggle('centered', look.h === 'center');
-    const val = el('span', { class: 'val', title: value || null }, option ? chip(option) : value);
-    (option ? val.firstChild : val).style.textDecoration = [look.u && 'underline', look.s && 'line-through'].filter(Boolean).join(' ');
+    const val = el('span', { class: 'val', title: value || null }, value);
+    val.style.textDecoration = [look.u && 'underline', look.s && 'line-through'].filter(Boolean).join(' ');
     dress(td, look);
     td.style.backgroundColor = look.fill;
     td.style.verticalAlign = look.v === PLAIN.v ? '' : look.v;
@@ -1017,7 +1013,7 @@
       return el('div', {
         id: `pick-${i}`, role: 'option', class: `opt${p.add ? ' add' : ''}`, 'aria-selected': String(chosen), onclick: p.run,
       },
-      p.add ? `Add “${p.add}” to the options` : chip(p.option),
+      p.add ? `Add “${p.add}” to the options` : p.option.label,
       chosen ? svg('tick', '0 0 14 14', 'M2.5 7.5 5.5 10.5 11.5 3.5') : null);
     }));
 
@@ -1145,7 +1141,7 @@
     closeEditor(false);
     const now = data.column.get(col.id);
     commit([
-      patch('column', col.id, { ...now, options: [...now.options, { label, color: nextColor(now.options.length) }] }),
+      patch('column', col.id, { ...now, options: [...now.options, { label }] }),
       patch('cell', `${row}:${col.id}`, label),
     ]);
     markActive(true);
@@ -1324,8 +1320,7 @@
     const ticked = (v) => (now().mode === 'only') === now().values.includes(v);
     const list = el('div', { class: 'checks', role: 'group', 'aria-label': 'Values' });
     const drawList = () => list.replaceChildren(...values.slice(0, MAX_VALUES).map((v) => {
-      const option = v && findOption(col, v);
-      return checkRow(option ? chip(option) : el('span', { class: v ? null : 'faint' }, v || 'Blank'), ticked(v), (on) => {
+      return checkRow(el('span', { class: v ? null : 'faint' }, v || 'Blank'), ticked(v), (on) => {
         const { mode, values: chosen } = now();
         const add = (mode === 'only') === on;
         update({ values: add ? [...chosen, v] : chosen.filter((x) => x !== v) });
@@ -1402,23 +1397,13 @@
 
   let dialogTarget = null; // { id } to edit, or { id: null, index } to add
 
-  function optionRow({ label = '', color, original = null }) {
+  function optionRow(label = '', original = null) {
     const input = el('input', { type: 'text', maxlength: 200, 'aria-label': 'Option' });
     input.value = label;
-    const swatch = el('button', { type: 'button', title: 'Change colour' });
-    const row = el('div', { class: 'option-row' }, swatch, input,
+    const row = el('div', { class: 'option-row' }, input,
       el('button', { type: 'button', class: 'drop', 'aria-label': 'Remove option', title: 'Remove option', onclick: () => row.remove() },
         svg('', '0 0 14 14', 'M3 3l8 8M11 3l-8 8')));
-    row.info = { color, original };
-    const paint = () => {
-      swatch.className = `swatch c-${row.info.color}`;
-      swatch.setAttribute('aria-label', `Colour: ${row.info.color}. Change`);
-    };
-    paint();
-    swatch.addEventListener('click', () => {
-      row.info.color = nextColor(COLORS.indexOf(row.info.color) + 1);
-      paint();
-    });
+    row.original = original;
     input.addEventListener('keydown', (e) => {
       if (e.isComposing) return;
       if (e.key === 'Enter') {
@@ -1443,7 +1428,7 @@
 
   function addOptionRow(after, label = '') {
     const box = $('optionRows');
-    const row = optionRow({ label, color: nextColor(box.children.length) });
+    const row = optionRow(label);
     if (after) after.after(row); else box.append(row);
     row.querySelector('input').focus();
     return row;
@@ -1456,8 +1441,8 @@
     $('columnHeading').textContent = col ? 'Edit column' : 'Add a column';
     $('columnSubmit').textContent = col ? 'Apply' : 'Add column';
     $('columnName').value = col ? col.name : '';
-    const rows = col ? col.options.map((o) => optionRow({ ...o, original: o.label })) : [];
-    if (!rows.length) rows.push(optionRow({ color: COLORS[0] }));
+    const rows = col ? col.options.map((o) => optionRow(o.label, o.label)) : [];
+    if (!rows.length) rows.push(optionRow());
     $('optionRows').replaceChildren(...rows);
     $('dateHint').hidden = !isDateColumn($('columnName').value);
     $('columnDialog').showModal();
@@ -1472,9 +1457,9 @@
     for (const row of $('optionRows').children) {
       const label = row.querySelector('input').value.trim();
       if (!label) continue;
-      const { color, original } = row.info;
+      const { original } = row;
       const twin = options.find((o) => same(o.label, label));
-      if (!twin) options.push({ label, color });
+      if (!twin) options.push({ label });
       if (original) renamed.set(original, twin ? twin.label : label);
     }
     const name = $('columnName').value.trim();
