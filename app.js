@@ -5,6 +5,9 @@
   const NEW_SHEET_ROWS = 30;
   const MIN_WIDTH = 70;
   const MAX_WIDTH = 800;
+  const MIN_HEIGHT = 26;
+  const MAX_HEIGHT = 500;
+  const MAX_VALUES = 300;  // most values listed in a filter
   const UNDO_LIMIT = 200;
   const PAGE = 1000;       // rows per read: Supabase returns at most this many at a time
   const WRITE_CHUNK = 500;
@@ -13,21 +16,47 @@
   const $ = (id) => document.getElementById(id);
   const { url = '', key = '' } = window.SHEET_CONFIG || {};
   const db = url && key ? window.supabase.createClient(url, key) : null;
-  const isLocal = !db;     // not connected yet: works in this browser only
 
   /* ---------- data ----------
-     Four kinds of record, each a Map of id -> value. Columns and rows are only
-     ever marked deleted, so undo works and nobody's cells are lost.
+     Six kinds of record, each a Map of id -> value. Columns and rows are only ever
+     marked deleted, so undo works and nobody's cells are lost. Every month is a sheet
+     of its own, with its own columns and rows.
        sheet   'main'        -> { title }
-       column  id            -> { name, width, options, position, deleted }
-       row     id            -> { position, deleted }
-       cell    'row:column'  -> text                                          */
+       month   '2026-12'     -> true
+       column  id            -> { month, name, width, options, position, deleted, format }
+       row     id            -> { month, position, deleted, height }
+       cell    'row:column'  -> text
+       look    'row:column'  -> formatting that differs from the column's            */
 
-  const KINDS = ['sheet', 'column', 'row', 'cell']; // write order: cells need their row and column first
-  const data = { sheet: new Map(), column: new Map(), row: new Map(), cell: new Map() };
+  const KINDS = ['sheet', 'month', 'column', 'row', 'cell', 'look'];
+  const WRITE_ORDER = ['sheet', 'column', 'row', 'cell', 'look']; // cells need their row and column first
+  const data = Object.fromEntries(KINDS.map((k) => [k, new Map()]));
   const revs = new Map();     // 'kind id' -> newest version number seen from the server
   const pending = new Map();  // 'kind id' -> [kind, id] changed here, not yet confirmed by the server
 
+  // Formatting: what each setting is when nobody has set it, and which values are allowed.
+  const isColor = (v) => v === '' || (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v));
+  const isFlag = (v) => typeof v === 'boolean';
+  const LOOK = {
+    b: [false, isFlag], i: [false, isFlag], u: [false, isFlag], s: [false, isFlag],
+    size: [14, (v) => Number.isInteger(v) && v >= 8 && v <= 60],
+    color: ['', isColor], fill: ['', isColor],
+    h: ['left', (v) => ['left', 'center', 'right'].includes(v)],
+    v: ['middle', (v) => ['top', 'middle', 'bottom'].includes(v)],
+    wrap: [false, isFlag],
+  };
+  const PLAIN = Object.fromEntries(Object.entries(LOOK).map(([k, [value]]) => [k, value]));
+
+  /** Drops anything unknown, and always lists settings in the same order so they can be compared. */
+  function cleanLook(raw) {
+    const out = {};
+    for (const [k, [, allowed]] of Object.entries(LOOK)) if (raw && k in raw && allowed(raw[k])) out[k] = raw[k];
+    return out;
+  }
+
+  const unsentMonths = new Map(); // row id -> month, for unsent edits to a month that isn't loaded
+  const monthOfRow = (id) => data.row.get(id)?.month ?? unsentMonths.get(id);
+  const splitCell = (id) => { const [row_id, column_id] = id.split(':'); return { row_id, column_id, month: monthOfRow(row_id) }; };
   const TABLES = {
     sheet: {
       name: 'sheet_info', keys: ['id'],
@@ -35,47 +64,67 @@
       read: (r) => ({ title: r.title }),
       write: (id, v) => ({ id, title: v.title }),
     },
+    month: { name: 'sheet_months', keys: ['id'], idOf: (r) => r.id, read: () => true },
     column: {
-      name: 'sheet_columns', keys: ['id'],
+      name: 'sheet_columns', keys: ['id'], monthly: true,
       idOf: (r) => r.id,
-      read: (r) => ({ name: r.name, width: r.width, options: cleanOptions(r.options), position: r.position, deleted: r.deleted }),
-      write: (id, v) => ({ id, name: v.name, width: v.width, options: v.options, position: v.position, deleted: v.deleted }),
+      read: (r) => ({
+        month: r.month ?? shown, name: r.name, width: r.width, options: cleanOptions(r.options),
+        position: r.position, deleted: r.deleted, format: cleanLook(r.format),
+      }),
+      write: (id, v) => ({ id, ...v }),
     },
     row: {
-      name: 'sheet_rows', keys: ['id'],
+      name: 'sheet_rows', keys: ['id'], monthly: true,
       idOf: (r) => r.id,
-      read: (r) => ({ position: r.position, deleted: r.deleted }),
-      write: (id, v) => ({ id, position: v.position, deleted: v.deleted }),
+      read: (r) => ({ month: r.month ?? shown, position: r.position, deleted: r.deleted, height: r.height ?? null }),
+      write: (id, v) => ({ id, ...v }),
     },
+    // Text and formatting share a table but are sent separately, so one person can
+    // colour a cell while another types in it.
     cell: {
-      name: 'sheet_cells', keys: ['row_id', 'column_id'],
+      name: 'sheet_cells', keys: ['row_id', 'column_id'], monthly: true,
       idOf: (r) => `${r.row_id}:${r.column_id}`,
       read: (r) => r.value,
-      write: (id, v) => { const [row_id, column_id] = id.split(':'); return { row_id, column_id, value: v }; },
+      write: (id, v) => ({ ...splitCell(id), value: v }),
+    },
+    look: {
+      name: 'sheet_cells', keys: ['row_id', 'column_id'], monthly: true,
+      idOf: (r) => `${r.row_id}:${r.column_id}`,
+      read: (r) => cleanLook(r.format),
+      write: (id, v) => ({ ...splitCell(id), format: v }),
     },
   };
+  const kindsIn = (table) => KINDS.filter((k) => TABLES[k].name === table);
+  const TABLE_NAMES = [...new Set(KINDS.map((k) => TABLES[k].name))];
 
+  const monthNow = () => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}`; };
+  let shown = monthNow();           // the month on screen
+  let calendarMonth = shown;        // the month it was when we last looked
+  const loadedMonths = new Set();
+  const histories = new Map();      // month -> { undo, redo }
   let view = { rows: [], cols: [], rowAt: new Map(), colAt: new Map() }; // what is on screen, in order
   let user = null;
   let isEditor = false;
-  let loaded = false;
+  let outdated = false;     // the database hasn't had the latest setup.sql yet: viewing only
   let live = false;
   let sending = false;
   let retryTimer = null;
   let retryWait = 2000;
   let loadError = '';
   let sendError = '';
-  let undoStack = [];
-  let redoStack = [];
   let active = null;        // { row, col } ids of the selected cell
+  let head = null;          // { row, col } ids of the opposite corner, when a range is selected
   let editor = null;
   let resizing = false;
   let redrawTimer = null;
 
-  const canEdit = () => loaded && (isLocal || isEditor);
+  const isLoaded = () => loadedMonths.has(shown);
+  const canEdit = () => isLoaded() && isEditor && !outdated;
   const title = () => data.sheet.get('main')?.title || 'Untitled sheet';
   const cellId = (r, c) => `${view.rows[r].id}:${view.cols[c].id}`;
   const cellText = (r, c) => data.cell.get(cellId(r, c)) || '';
+  const lookOf = (rowId, col) => ({ ...PLAIN, ...col.format, ...data.look.get(`${rowId}:${col.id}`) });
   const equal = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
   function cleanOptions(list) {
@@ -160,6 +209,8 @@
     return m >= 1 && date.getUTCMonth() === m - 1 && date.getUTCDate() === d ? date : null;
   }
 
+  const monthTitle = (id) => `${MONTHS[Number(id.slice(5)) - 1]} ${id.slice(0, 4)}`;
+
   let toastTimer;
   function toast(message, action) {
     const box = $('toast');
@@ -178,28 +229,37 @@
 
   const patch = (kind, id, after) => {
     const now = data[kind].get(id);
-    const empty = kind === 'cell' ? '' : kind === 'sheet' ? { title: title() } : { ...after, deleted: true };
+    const empty = kind === 'cell' ? '' : kind === 'look' ? {} : kind === 'sheet' ? { title: title() } : { ...after, deleted: true };
     return { kind, id, before: now ?? empty, after };
   };
 
   function commit(patches) {
     patches = patches.filter((p) => !equal(p.before, p.after));
     if (!patches.length) return;
-    undoStack.push(patches);
-    if (undoStack.length > UNDO_LIMIT) undoStack.shift();
-    redoStack = [];
+    const past = history();
+    past.undo.push(patches);
+    if (past.undo.length > UNDO_LIMIT) past.undo.shift();
+    past.redo = [];
+    // What you just edited stays in view, even if it no longer matches the filter.
+    for (const p of patches) if (p.kind === 'cell') kept.add(p.id.split(':')[0]);
     write(patches);
+  }
+
+  function history() {
+    if (!histories.has(shown)) histories.set(shown, { undo: [], redo: [] });
+    return histories.get(shown);
   }
 
   function write(patches) {
     for (const { kind, id, after } of patches) {
       data[kind].set(id, after);
-      if (!isLocal) pending.set(`${kind} ${id}`, [kind, id]);
+      pending.set(`${kind} ${id}`, [kind, id]);
     }
     keep();
-    if (patches.every((p) => p.kind === 'cell')) {
+    if (patches.every((p) => p.kind === 'cell' || p.kind === 'look')) {
       for (const p of patches) drawCellById(p.id);
       renderBar();
+      updateTools();
     } else {
       render();
     }
@@ -220,14 +280,13 @@
     }
     renderBar();
   }
-  const undo = () => timeTravel(undoStack, redoStack, 'before');
-  const redo = () => timeTravel(redoStack, undoStack, 'after');
+  const undo = () => timeTravel(history().undo, history().redo, 'before');
+  const redo = () => timeTravel(history().redo, history().undo, 'after');
 
-  /** Keeps unsent work (or, when not connected, the whole sheet) in this browser. */
+  /** Keeps unsent work in this browser until the server has it. */
   function keep() {
-    if (isLocal) store.set('sheet-local', KINDS.map((k) => [...data[k]]));
-    else if (pending.size) store.set('sheet-unsent', [...pending.values()].map(([kind, id]) => [kind, id, data[kind].get(id)]));
-    else store.remove('sheet-unsent');
+    if (pending.size) store.set('sheet-unsent-2', [...pending.values()].map(([kind, id]) => [kind, id, data[kind].get(id), monthOfRow(id.split(':')[0])]));
+    else store.remove('sheet-unsent-2');
   }
 
   /* ---------- syncing ---------- */
@@ -247,16 +306,18 @@
     revs.set(key, record.rev);
     if (pending.has(key)) return false; // our newer change is about to replace it
     const value = TABLES[kind].read(record);
-    if (equal(data[kind].get(id), value)) return false;
+    // A cell that was never filled in is the same as one that is empty.
+    if (equal(data[kind].get(id) ?? { cell: '', look: {} }[kind], value)) return false;
     data[kind].set(id, value);
     return true;
   }
 
-  async function readTable(kind) {
-    const { name, keys } = TABLES[kind];
+  async function readTable(name, month) {
+    const { keys, monthly } = TABLES[kindsIn(name)[0]];
     const all = [];
     for (;;) {
       let query = db.from(name).select('*');
+      if (monthly && month) query = query.eq('month', month);
       for (const k of keys) query = query.order(k);
       const page = check(await query.range(all.length, all.length + PAGE - 1));
       all.push(...page);
@@ -264,28 +325,79 @@
     }
   }
 
+  /** Reads the month on screen, starting this month's sheet first if nobody has yet. */
   async function pull() {
+    const month = shown;
+    const missing = (err) => ['PGRST205', '42P01', '42703'].includes(err.code);
+    let records;
     try {
-      const tables = await Promise.all(KINDS.map(readTable));
+      try {
+        records = await Promise.all(TABLE_NAMES.map((name) => readTable(name, month)));
+        const now = monthNow();
+        if (!records[TABLE_NAMES.indexOf('sheet_months')].some((m) => m.id === now)) {
+          check(await db.rpc('sheet_open_month', { wanted: now }));
+          records = await Promise.all(TABLE_NAMES.map((name) => readTable(name, month)));
+        }
+        outdated = false;
+      } catch (err) {
+        if (!missing(err)) throw err;
+        // Before setup.sql is run again there are no months. The sheet can still be read.
+        records = await Promise.all(TABLE_NAMES.map((name) => (name === 'sheet_months' ? [{ id: month, rev: 0 }] : readTable(name))));
+        outdated = true;
+      }
       let changed = false;
-      KINDS.forEach((kind, i) => { for (const r of tables[i]) if (receive(kind, r)) changed = true; });
-      const first = !loaded;
-      loaded = true;
+      TABLE_NAMES.forEach((name, i) => {
+        for (const record of records[i]) for (const kind of kindsIn(name)) if (receive(kind, record)) changed = true;
+      });
+      const first = !loadedMonths.size;
+      if (!loadedMonths.has(month)) { loadedMonths.add(month); changed = true; }
       loadError = '';
       if (first) restoreUnsent();
-      if (first || changed) scheduleRender(0); else renderBar();
+      // A wrong clock on this computer can ask for a month that doesn't exist.
+      if (!data.month.has(shown) && data.month.size) return showMonth(monthList().at(-1));
+      if (changed) scheduleRender(0); else renderBar();
     } catch (err) {
-      loadError = err.code === 'PGRST205' || err.code === '42P01'
+      loadError = missing(err)
         ? 'The database isn’t set up yet. Run setup.sql in Supabase.'
         : 'Can’t reach the sheet right now. Trying again…';
       renderBar();
     }
   }
 
+  const monthList = () => [...data.month.keys()].sort();
+
+  function showMonth(id) {
+    if (id === shown) return;
+    closeEditor(true);
+    closePanel();
+    shown = id;
+    active = head = null;
+    // Which columns are hidden carries over; filters are about one month's contents.
+    personal.filters = {};
+    personal.sort = null;
+    search = $('search').value = '';
+    applyView();
+    pull();
+  }
+
+  /** When a new month begins while the page is open, move on to its sheet. */
+  async function checkCalendar() {
+    const now = monthNow();
+    if (now === calendarMonth) return;
+    const wasCurrent = shown === calendarMonth;
+    calendarMonth = now;
+    await pull();
+    if (!data.month.has(now)) return;
+    const occupied = editor || document.querySelector('dialog[open]');
+    if (wasCurrent && !occupied) { showMonth(now); toast(`${monthTitle(now)} has started.`); }
+    else { renderMonths(); toast(`${monthTitle(now)} has started.`, { label: 'Open it', run: () => showMonth(now) }); }
+  }
+
   function restoreUnsent() {
     if (!isEditor) return;
-    for (const [kind, id, value] of store.get('sheet-unsent') || []) {
+    for (const [kind, id, value, month] of store.get('sheet-unsent-2') || []) {
       if (!data[kind] || value == null) continue;
+      if (month) unsentMonths.set(id.split(':')[0], month);
       data[kind].set(id, value);
       pending.set(`${kind} ${id}`, [kind, id]);
     }
@@ -293,12 +405,12 @@
   }
 
   async function send() {
-    if (isLocal || !isEditor || sending || !pending.size) return;
+    if (!isEditor || outdated || sending || !pending.size) return;
     clearTimeout(retryTimer);
     sending = true;
     renderBar();
     try {
-      for (const kind of KINDS) {
+      for (const kind of WRITE_ORDER) {
         const { name, keys, write: toRecord, idOf } = TABLES[kind];
         const batch = [...pending.values()].filter(([k]) => k === kind).map(([, id]) => [id, data[kind].get(id)]);
         for (let i = 0; i < batch.length; i += WRITE_CHUNK) {
@@ -339,11 +451,17 @@
 
   function listen() {
     let channel = db.channel('sheet');
-    for (const kind of KINDS) {
-      channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: TABLES[kind].name }, (msg) => {
-        if (!loaded || msg.eventType === 'DELETE' || !receive(kind, msg.new)) return;
-        if (kind === 'cell') drawCellById(TABLES.cell.idOf(msg.new), true);
-        else scheduleRender();
+    for (const table of TABLE_NAMES) {
+      channel = channel.on('postgres_changes', { event: '*', schema: 'public', table }, (msg) => {
+        if (msg.eventType === 'DELETE') return;
+        const kinds = kindsIn(table);
+        // Other months are read in full when someone opens them.
+        if (TABLES[kinds[0]].monthly && !loadedMonths.has(msg.new.month ?? shown)) return;
+        const changed = kinds.filter((kind) => receive(kind, msg.new));
+        if (!changed.length) return;
+        if (table === 'sheet_months') renderMonths();
+        else if (table !== 'sheet_cells' || isFiltering()) scheduleRender();
+        else { drawCellById(TABLES.cell.idOf(msg.new), changed.includes('cell')); updateTools(); }
       });
     }
     channel
@@ -364,10 +482,9 @@
   }
 
   async function start() {
-    if (isLocal) {
-      (store.get('sheet-local') || []).forEach((entries, i) => { data[KINDS[i]] = new Map(entries); });
-      loaded = true;
-      render();
+    if (!db) {
+      loadError = 'Not connected. Add your Supabase details to config.js.';
+      renderBar();
       return;
     }
     await checkAccess();
@@ -383,11 +500,12 @@
       if (document.hidden) return;
       if (user && !isEditor) {
         await checkAccess();
-        if (isEditor && loaded) { restoreUnsent(); render(); }
+        if (isEditor && isLoaded()) { restoreUnsent(); render(); }
       }
-      if (!loaded || !live) pull();
+      checkCalendar();
+      if (!isLoaded() || !live || outdated) pull();
     }, RECHECK_MS);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) { pull(); send(); } });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { checkCalendar(); pull(); send(); } });
     addEventListener('online', () => { pull(); send(); });
     addEventListener('offline', renderBar);
   }
@@ -396,7 +514,20 @@
 
   function render() {
     renderBar();
+    renderMonths();
     renderGrid();
+    renderFilterBar();
+  }
+
+  function renderMonths() {
+    const nav = $('months');
+    const list = monthList();
+    nav.hidden = !list.length;
+    nav.replaceChildren(...list.map((id) => el('button', {
+      type: 'button', 'aria-current': id === shown ? 'true' : null, onclick: () => showMonth(id),
+    }, monthTitle(id))));
+    const tab = nav.querySelector('[aria-current]');
+    if (tab) nav.scrollLeft = tab.offsetLeft - (nav.clientWidth - tab.offsetWidth) / 2;
   }
 
   /** Draws changes from others, many at once. Waits out a drag or half-composed text. */
@@ -415,34 +546,139 @@
     $('titleText').hidden = edit;
     $('titleInput').hidden = !edit;
     if (document.activeElement !== $('titleInput')) $('titleInput').value = title();
-    $('undoBtn').hidden = $('redoBtn').hidden = !edit;
-    $('undoBtn').disabled = !undoStack.length;
-    $('redoBtn').disabled = !redoStack.length;
-    $('signInBtn').hidden = isLocal || Boolean(user);
-    $('signOutBtn').hidden = isLocal || !user;
-    $('shareBtn').hidden = isLocal;
+    $('tools').hidden = !isLoaded();
+    $('tools').classList.toggle('viewing', !edit);
+    $('undoBtn').disabled = !history().undo.length;
+    $('redoBtn').disabled = !history().redo.length;
+    $('signInBtn').hidden = !db || Boolean(user);
+    $('signOutBtn').hidden = !user;
+    $('shareBtn').hidden = !db;
 
     const error = loadError || (pending.size ? sendError : '');
     const s = $('status');
     s.className = error ? 'bad' : '';
-    s.textContent = error || (!loaded ? 'Loading…'
-      : isLocal ? 'Not connected yet. Changes stay in this browser.'
+    s.textContent = error || (!isLoaded() ? 'Loading…'
+      : outdated && isEditor ? 'Editing is paused. Run setup.sql again in Supabase to finish the update.'
       : edit ? (pending.size ? 'Saving…' : 'All changes saved')
       : user ? 'View only. This account hasn’t been given edit access.'
       : live ? 'View only. Updates live.' : 'View only');
   }
 
-  const inOrder = (map) => [...map].filter(([, v]) => !v.deleted)
+  /** Everything in the month on screen, in order, including what is hidden or filtered out. */
+  const inOrder = (map) => [...map].filter(([, v]) => !v.deleted && v.month === shown)
     .map(([id, v]) => ({ id, ...v }))
     .sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : 1));
+
+  const allRows = () => inOrder(data.row);
+  const allCols = () => inOrder(data.column);
+
+  /* ---------- hiding, filtering and sorting ----------
+     These only change what this browser shows. Nobody else's view is affected. */
+
+  const personal = { hidden: [], filters: {}, sort: null, ...store.get('sheet-view') };
+  if (personal.month !== shown) { personal.filters = {}; personal.sort = null; }
+  const kept = new Set();  // rows shown regardless of the filter, because they were just edited or added
+  let search = '';
+
+  const base = (colId) => colId.split('~')[0]; // the same column has the same base in every month
+  const filterFor = (col) => personal.filters[base(col.id)] || { text: '', from: '', to: '', mode: 'hide', values: [] };
+  const isActiveFilter = (f) => Boolean(f.text || f.from || f.to || f.mode === 'only' || f.values.length);
+  const activeFilters = () => allCols().map((col) => ({ col, f: filterFor(col) })).filter(({ f }) => isActiveFilter(f));
+  const isFiltering = () => Boolean(search.trim() || personal.sort || activeFilters().length);
+
+  function setFilter(col, f) {
+    if (isActiveFilter(f)) personal.filters[base(col.id)] = f; else delete personal.filters[base(col.id)];
+    applyView();
+  }
+
+  function applyView() {
+    kept.clear();
+    store.set('sheet-view', { ...personal, month: shown });
+    render();
+  }
+
+  function clearFilters() {
+    personal.filters = {};
+    personal.sort = null;
+    search = $('search').value = '';
+    closePanel();
+    applyView();
+  }
+
+  function passes(f, text) {
+    const inList = f.values.includes(text);
+    if (f.mode === 'only' ? !inList : inList) return false;
+    if (f.text && !text.toLocaleLowerCase().includes(f.text.trim().toLocaleLowerCase())) return false;
+    if (f.from || f.to) {
+      const date = parseDate(text);
+      if (!date || (f.from && date < parseDate(f.from)) || (f.to && date > parseDate(f.to))) return false;
+    }
+    return true;
+  }
+
+  function compareText(col, dir) {
+    const dates = isDateColumn(col.name);
+    return (a, b) => {
+      if (!a || !b) return a === b ? 0 : a ? -1 : 1; // blanks stay last either way
+      const [x, y] = dates ? [parseDate(a), parseDate(b)] : [null, null];
+      if (dates && (x || y)) return !x ? 1 : !y ? -1 : (x - y) * dir;
+      return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) * dir;
+    };
+  }
+
+  function visibleRows(rows, cols) {
+    const text = (row, col) => data.cell.get(`${row.id}:${col.id}`) || '';
+    const filters = activeFilters();
+    const needle = search.trim().toLocaleLowerCase();
+    const result = rows.filter((row) => kept.has(row.id) || (
+      filters.every(({ col, f }) => passes(f, text(row, col)))
+      && (!needle || cols.some((col) => text(row, col).toLocaleLowerCase().includes(needle)))));
+    const sortCol = personal.sort && cols.find((col) => base(col.id) === personal.sort.col);
+    if (sortCol) {
+      const compare = compareText(sortCol, personal.sort.dir);
+      result.sort((a, b) => compare(text(a, sortCol), text(b, sortCol)) || a.n - b.n);
+    }
+    return result;
+  }
+
+  function describeFilter({ mode, values, text, from, to }) {
+    const list = values.slice(0, 3).map((v) => v || 'blank').join(', ') + (values.length > 3 ? ` +${values.length - 3}` : '');
+    return [
+      mode === 'only' ? list || 'nothing ticked' : values.length ? `not ${list}` : '',
+      text && `contains “${text.trim()}”`,
+      from && `from ${formatDate(parseDate(from))}`, to && `to ${formatDate(parseDate(to))}`,
+    ].filter(Boolean).join(', ');
+  }
+
+  function renderFilterBar() {
+    const bar = $('filterBar');
+    const cols = allCols();
+    const hidden = cols.filter((col) => personal.hidden.includes(base(col.id))).length;
+    $('columnsBtn').disabled = $('filterBtn').disabled = !cols.length;
+    $('columnsBtn').textContent = hidden ? `Columns (${hidden} hidden)` : 'Columns';
+    bar.hidden = !isLoaded() || !cols.length || !isFiltering();
+    if (bar.hidden) return;
+    const tag = (label, remove) => el('span', { class: 'tag' }, el('span', {}, label),
+      el('button', { type: 'button', 'aria-label': `Remove: ${label}`, onclick: remove }, svg('', '0 0 14 14', 'M3.5 3.5l7 7M10.5 3.5l-7 7')));
+    const sortCol = personal.sort && cols.find((col) => base(col.id) === personal.sort.col);
+    bar.replaceChildren(
+      el('strong', {}, `Showing ${view.rows.length} of ${allRows().length} rows`),
+      ...(search.trim() ? [tag(`Search: ${search.trim()}`, () => { search = $('search').value = ''; applyView(); })] : []),
+      ...activeFilters().map(({ col, f }) => tag(`${col.name}: ${describeFilter(f)}`, () => { closePanel(); setFilter(col, { text: '', from: '', to: '', mode: 'hide', values: [] }); })),
+      ...(sortCol ? [tag(`Sorted by ${sortCol.name}, ${sortLabel(sortCol, personal.sort.dir)}`, () => { personal.sort = null; applyView(); })] : []),
+      el('button', { type: 'button', class: 'btn quiet', onclick: clearFilters }, 'Clear all'));
+  }
+
+  const sortLabel = (col, dir) => (isDateColumn(col.name) ? ['newest first', 'oldest first'] : ['Z to A', 'A to Z'])[dir > 0 ? 1 : 0];
 
   function renderGrid() {
     closeMenu();
     const old = view;
     const typing = editor && { row: old.rows[editor.r].id, focused: document.activeElement === editor.input,
       from: editor.input.selectionStart, to: editor.input.selectionEnd };
-    const rows = inOrder(data.row);
-    const cols = inOrder(data.column);
+    const every = allCols();
+    const rows = visibleRows(allRows().map((row, i) => ({ ...row, n: i + 1 })), every);
+    const cols = every.filter((col) => !personal.hidden.includes(base(col.id)));
     view = {
       rows, cols,
       rowAt: new Map(rows.map((r, i) => [r.id, i])),
@@ -450,13 +686,14 @@
     };
 
     const edit = canEdit();
-    $('scroller').hidden = !loaded || !cols.length;
-    $('empty').hidden = !loaded || cols.length > 0;
-    $('emptyTitle').textContent = edit ? 'Start with a column' : 'Nothing here yet';
-    $('emptyText').textContent = edit
-      ? 'Name it, then list the options people can pick. Cells also accept anything you type.'
+    $('scroller').hidden = !isLoaded() || !cols.length;
+    $('empty').hidden = !isLoaded() || cols.length > 0;
+    $('emptyTitle').textContent = every.length ? 'All columns are hidden' : edit ? 'Start with a column' : 'Nothing here yet';
+    $('emptyText').textContent = every.length ? 'Only you have them hidden. Other people still see them.'
+      : edit ? 'Name it, then list the options people can pick. Cells also accept anything you type.'
       : 'Columns will appear here as soon as someone adds them.';
-    $('emptyBtn').hidden = !edit;
+    $('emptyBtn').hidden = !every.length && !edit;
+    $('emptyBtn').textContent = every.length ? 'Show all columns' : 'Add a column';
     $('addRowsBtn').hidden = !edit;
 
     const grid = $('grid');
@@ -467,28 +704,32 @@
       const c = view.colAt.get(active.col) ?? Math.min(old.colAt.get(active.col) ?? 0, cols.length - 1);
       active = rows[r] && cols[c] ? { row: rows[r].id, col: cols[c].id } : null;
     }
+    if (head && !(view.rowAt.has(head.row) && view.colAt.has(head.col))) head = null;
     if (!cols.length) { closeEditor(false); grid.replaceChildren(); return; }
     grid.className = edit ? 'editable' : '';
 
-    const head = el('tr', {}, el('th', { class: 'gutter', 'aria-label': 'Row number' }));
+    const top = el('tr', {}, el('th', { class: 'gutter', 'aria-label': 'Row number' }));
     cols.forEach((col, c) => {
-      const label = el('span', { title: col.name }, col.name);
-      head.append(el('th', { scope: 'col', 'data-c': c },
-        edit
-          ? el('button', { class: 'col-btn', type: 'button', 'aria-haspopup': 'menu' }, label, caret())
-          : el('div', { class: 'col-label' }, label),
+      const sorted = personal.sort?.col === base(col.id) && personal.sort.dir;
+      top.append(el('th', { scope: 'col', 'data-c': c, 'aria-sort': sorted ? (sorted > 0 ? 'ascending' : 'descending') : null },
+        el('button', { class: 'col-btn', type: 'button', 'aria-haspopup': 'menu' },
+          el('span', { title: col.name }, col.name),
+          isActiveFilter(filterFor(col)) ? svg('mark', '0 0 14 14', 'M2 3h10L8.2 7.6V11L5.8 12V7.6z') : null,
+          sorted ? svg('mark', '0 0 14 14', sorted > 0 ? 'M7 12V2.5M3.5 6 7 2.5 10.5 6' : 'M7 2v9.5M3.5 8 7 11.5 10.5 8') : null,
+          caret()),
         edit ? el('div', { class: 'grip' }) : null));
     });
-    head.append(el('th', { class: 'tail' }, edit
+    top.append(el('th', { class: 'tail' }, edit
       ? el('button', { class: 'btn quiet', type: 'button', onclick: () => openColumnDialog(null) }, 'Add column')
       : null));
 
     const body = el('tbody');
-    rows.forEach((_, r) => {
-      const n = String(r + 1);
-      const tr = el('tr', {}, el('th', { class: 'gutter', scope: 'row' }, edit
-        ? el('button', { type: 'button', 'aria-label': `Row ${n} actions`, 'aria-haspopup': 'menu', tabindex: -1 }, n)
-        : n));
+    rows.forEach((row, r) => {
+      const n = String(row.n);
+      const tr = el('tr', {}, el('th', { class: 'gutter', scope: 'row', 'data-r': r }, ...(edit
+        ? [el('button', { type: 'button', 'aria-label': `Row ${n} actions`, 'aria-haspopup': 'menu', tabindex: -1 }, n), el('div', { class: 'row-grip' })]
+        : [n])));
+      if (row.height) tr.style.setProperty('--row', `${row.height}px`);
       cols.forEach((_, c) => tr.append(el('td', { class: 'cell', role: 'gridcell', tabindex: -1, 'data-r': r, 'data-c': c })));
       tr.append(el('td', { class: 'tail' }));
       body.append(tr);
@@ -496,11 +737,11 @@
 
     grid.replaceChildren(
       el('colgroup', {}, el('col'), ...cols.map(() => el('col')), el('col')),
-      el('thead', {}, head), body);
+      el('thead', {}, top), body);
     sizeColumns();
     for (let r = 0; r < rows.length; r++) for (let c = 0; c < cols.length; c++) drawCell(r, c);
-    if (active) markActive(hadFocus && !typing);
-    else cellAt(0, 0)?.setAttribute('tabindex', 0);
+    markActive(hadFocus && !typing);
+    if (!active) cellAt(0, 0)?.setAttribute('tabindex', 0);
     if (typing) carryEditorOver(typing);
   }
 
@@ -532,10 +773,26 @@
     const value = cellText(r, c);
     const option = value && findOption(col, value);
     const isDate = isDateColumn(col.name);
+    const look = lookOf(view.rows[r].id, col);
     td.classList.toggle('has-list', isDate || col.options.length > 0);
-    td.replaceChildren(
-      el('span', { class: 'val', title: value || null }, option ? chip(option) : value),
-      ...(isDate ? [calendarIcon()] : col.options.length ? [caret()] : []));
+    td.classList.toggle('wrap', look.wrap);
+    td.classList.toggle('centered', look.h === 'center');
+    const val = el('span', { class: 'val', title: value || null }, option ? chip(option) : value);
+    (option ? val.firstChild : val).style.textDecoration = [look.u && 'underline', look.s && 'line-through'].filter(Boolean).join(' ');
+    dress(td, look);
+    td.style.backgroundColor = look.fill;
+    td.style.verticalAlign = look.v === PLAIN.v ? '' : look.v;
+    td.replaceChildren(val, ...(isDate ? [calendarIcon()] : col.options.length ? [caret()] : []));
+  }
+
+  /** Text settings shared by a cell and the box you type into. */
+  function dress(node, look) {
+    const s = node.style;
+    s.color = look.color;
+    s.fontSize = look.size === PLAIN.size ? '' : `${look.size}px`;
+    s.fontWeight = look.b ? '700' : '';
+    s.fontStyle = look.i ? 'italic' : '';
+    s.textAlign = look.h === PLAIN.h ? '' : look.h;
   }
 
   function drawCellById(id, highlight) {
@@ -553,18 +810,114 @@
 
   const where = () => active && { r: view.rowAt.get(active.row), c: view.colAt.get(active.col) };
 
+  /** The selected cells, as screen positions from corner to corner. */
+  function selection() {
+    const a = where();
+    if (!a) return null;
+    const b = head ? { r: view.rowAt.get(head.row), c: view.colAt.get(head.col) } : a;
+    const s = { r1: Math.min(a.r, b.r), r2: Math.max(a.r, b.r), c1: Math.min(a.c, b.c), c2: Math.max(a.c, b.c) };
+    s.many = s.r1 !== s.r2 || s.c1 !== s.c2;
+    s.wholeCols = s.r1 === 0 && s.r2 === view.rows.length - 1;
+    s.wholeRows = s.c1 === 0 && s.c2 === view.cols.length - 1;
+    return s;
+  }
+
   function markActive(focus) {
     const grid = $('grid');
-    grid.querySelectorAll('.on').forEach((n) => n.classList.remove('on'));
+    if (!grid.tHead) return updateTools();
+    grid.querySelectorAll('.on, .sel').forEach((n) => n.classList.remove('on', 'sel'));
     grid.querySelectorAll('td[tabindex="0"]').forEach((n) => n.setAttribute('tabindex', -1));
     const at = where();
     const td = at && cellAt(at.r, at.c);
+    updateTools();
     if (!td) return;
+    const s = selection();
+    for (let r = s.r1; r <= s.r2; r++) {
+      $('grid').tBodies[0].rows[r].cells[0].classList.add('on');
+      if (s.many) for (let c = s.c1; c <= s.c2; c++) cellAt(r, c).classList.add('sel');
+    }
+    for (let c = s.c1; c <= s.c2; c++) grid.tHead.rows[0].cells[c + 1].classList.add('on');
     td.classList.add('on');
-    td.parentElement.classList.add('on');
-    grid.tHead.rows[0].cells[at.c + 1].classList.add('on');
     td.setAttribute('tabindex', 0);
-    if (focus) { td.focus({ preventScroll: true }); reveal(td); }
+    if (focus) {
+      td.focus({ preventScroll: true });
+      const end = head && cellAt(view.rowAt.get(head.row), view.colAt.get(head.col));
+      if (!head || (!s.wholeCols && !s.wholeRows)) reveal(end || td);
+    }
+  }
+
+  function select(r1, c1, r2, c2) {
+    if (!view.rows.length || !view.cols.length) return;
+    active = { row: view.rows[r1].id, col: view.cols[c1].id };
+    extendTo(r2, c2);
+  }
+
+  /** Stretches the selection from the active cell to another one. */
+  function extendTo(r, c) {
+    const to = { row: view.rows[clamp(r, 0, view.rows.length - 1)].id, col: view.cols[clamp(c, 0, view.cols.length - 1)].id };
+    head = to.row === active.row && to.col === active.col ? null : to;
+    markActive(true);
+  }
+
+  /** Calls fn(rowId, column) for every selected cell. */
+  function eachSelected(fn) {
+    const s = selection();
+    if (!s) return [];
+    const out = [];
+    for (let r = s.r1; r <= s.r2; r++) for (let c = s.c1; c <= s.c2; c++) out.push(fn(view.rows[r].id, view.cols[c]));
+    return out;
+  }
+
+  /* ---------- formatting ---------- */
+
+  /** Applies settings such as { b: true } to the selection. */
+  function format(settings) {
+    const s = selection();
+    if (!s || !canEdit()) return;
+    // A whole column keeps its formatting itself, so new rows and next month's sheet get it too.
+    const wholeCols = s.wholeCols && view.rows.length === allRows().length;
+    const patches = [];
+    const formats = new Map();
+    for (let c = s.c1; c <= s.c2; c++) {
+      const { id } = view.cols[c];
+      const now = data.column.get(id);
+      let own = now.format;
+      if (wholeCols) {
+        own = { ...own, ...settings };
+        for (const k of Object.keys(settings)) if (own[k] === PLAIN[k]) delete own[k];
+        own = cleanLook(own);
+        patches.push(patch('column', id, { ...now, format: own }));
+      }
+      formats.set(id, own);
+    }
+    eachSelected((rowId, col) => patches.push(lookPatch(rowId, col.id, settings, formats.get(col.id))));
+    commit(patches);
+    markActive(false);
+  }
+
+  /** A cell only stores settings that differ from its column's. */
+  function lookPatch(rowId, colId, settings, columnFormat = data.column.get(colId).format) {
+    const id = `${rowId}:${colId}`;
+    const next = { ...data.look.get(id), ...settings };
+    for (const k of Object.keys(next)) if (next[k] === (columnFormat[k] ?? PLAIN[k])) delete next[k];
+    return patch('look', id, cleanLook(next));
+  }
+
+  const activeLook = () => { const at = where(); return at ? lookOf(view.rows[at.r].id, view.cols[at.c]) : null; };
+  const toggleLook = (k) => { const look = activeLook(); if (look) format({ [k]: !look[k] }); };
+  const setSize = (n) => { if (Number.isFinite(n)) format({ size: clamp(Math.round(n), 8, 60) }); };
+
+  function updateTools() {
+    const look = canEdit() ? activeLook() : null;
+    $('tools').querySelectorAll('[data-look]').forEach((b) => {
+      const [k, v] = b.dataset.look.split(':');
+      b.disabled = !look;
+      if (k !== 'clear') b.setAttribute('aria-pressed', String(Boolean(look && (v ? look[k] === v : look[k]))));
+    });
+    $('tools').querySelectorAll('[data-size], [data-color], #sizeInput').forEach((b) => { b.disabled = !look; });
+    if (document.activeElement !== $('sizeInput')) $('sizeInput').value = look ? look.size : '';
+    $('textBar').style.fill = look?.color || 'currentColor';
+    $('fillBar').style.fill = look?.fill || 'transparent';
   }
 
   /** Scrolls a cell clear of the sticky header and row numbers. */
@@ -588,6 +941,7 @@
       row: view.rows[clamp(r, 0, view.rows.length - 1)].id,
       col: view.cols[clamp(c, 0, view.cols.length - 1)].id,
     };
+    head = null;
     markActive(focus);
   }
 
@@ -620,9 +974,10 @@
     const input = el('input', {
       class: 'cell-input', type: 'text', role: 'combobox', autocomplete: 'off', spellcheck: 'false',
       'aria-autocomplete': 'list', 'aria-expanded': 'true', 'aria-controls': 'pickerList',
-      'aria-label': `${col.name}, row ${r + 1}`,
+      'aria-label': `${col.name}, row ${view.rows[r].n}`,
     });
     input.value = typed ?? original;
+    dress(input, lookOf(view.rows[r].id, col));
     td.append(input);
     editor = {
       r, c, col, td, input, original, filtering: typed != null, hot: -1, picks: [],
@@ -812,15 +1167,20 @@
     };
   }
 
-  function insertRows(index, count) {
-    const { slots, patches } = openSlots('row', view.rows, index, count);
-    return [...patches, ...slots.map((position) => patch('row', newId(), { position, deleted: false }))];
+  /** `index` counts all rows of the month, including any that are filtered out. */
+  function insertRows(index, count, extra = {}) {
+    const { slots, patches } = openSlots('row', allRows(), index, count);
+    const added = slots.map((position) => patch('row', newId(), { month: shown, position, deleted: false, height: null, ...extra }));
+    for (const p of added) kept.add(p.id);
+    return [...patches, ...added];
   }
 
-  function moveColumn(c, to) {
-    const others = view.cols.filter((_, i) => i !== c);
-    const { slots, patches } = openSlots('column', others, to, 1);
+  /** Moves a column past its visible neighbour. */
+  function moveColumn(c, by) {
     const { id } = view.cols[c];
+    const others = allCols().filter((col) => col.id !== id);
+    const to = others.findIndex((col) => col.id === view.cols[c + by].id) + (by > 0 ? 1 : 0);
+    const { slots, patches } = openSlots('column', others, to, 1);
     commit([...patches, patch('column', id, { ...data.column.get(id), position: slots[0] })]);
   }
 
@@ -841,37 +1201,201 @@
     const menu = $('menu');
     if (menu.hidden) return;
     menu.hidden = true;
-    if (refocus) menu.anchor.focus();
+    if (!refocus) return;
+    if (active && menu.anchor.closest('#grid')) $('grid').querySelector('td.on')?.focus({ preventScroll: true });
+    else menu.anchor.focus();
   }
+
+  const plural = (n, word) => (n === 1 ? word : `${n} ${word}s`);
 
   function columnMenu(anchor, c) {
     const col = view.cols[c];
+    const every = allCols();
+    const index = every.findIndex((x) => x.id === col.id);
+    const s = selection();
+    const chosen = s && s.wholeCols && c >= s.c1 && c <= s.c2 ? view.cols.slice(s.c1, s.c2 + 1) : [col];
+    const many = plural(chosen.length, 'column');
+    const sortBy = (dir) => ({ label: `Sort ${sortLabel(col, dir)}`, run: () => { personal.sort = { col: base(col.id), dir }; applyView(); } });
     openMenu(anchor, [
-      { label: 'Edit name and options', run: () => openColumnDialog(col.id) },
-      '-',
-      { label: 'Insert column left', run: () => openColumnDialog(null, c) },
-      { label: 'Insert column right', run: () => openColumnDialog(null, c + 1) },
-      c > 0 && { label: 'Move left', run: () => moveColumn(c, c - 1) },
-      c < view.cols.length - 1 && { label: 'Move right', run: () => moveColumn(c, c + 1) },
-      '-',
-      { label: 'Delete column', danger: true, run: () => {
-        commit([patch('column', col.id, { ...data.column.get(col.id), deleted: true })]);
-        toast(`Deleted “${col.name}”.`, { label: 'Undo', run: undo });
-      } },
+      { label: 'Filter…', run: () => openFilter(anchor.getBoundingClientRect(), col) },
+      sortBy(1), sortBy(-1),
+      { label: `Hide ${many}`, run: () => hideColumns(chosen) },
+      ...(!canEdit() ? [] : [
+        '-',
+        { label: 'Edit name and options', run: () => openColumnDialog(col.id) },
+        { label: `Resize ${many}`, run: () => openSizeDialog('column', chosen) },
+        { label: 'Insert column left', run: () => openColumnDialog(null, index) },
+        { label: 'Insert column right', run: () => openColumnDialog(null, index + 1) },
+        c > 0 && { label: 'Move left', run: () => moveColumn(c, -1) },
+        c < view.cols.length - 1 && { label: 'Move right', run: () => moveColumn(c, 1) },
+        '-',
+        { label: `Delete ${many}`, danger: true, run: () => {
+          commit(chosen.map(({ id }) => patch('column', id, { ...data.column.get(id), deleted: true })));
+          toast(chosen.length > 1 ? `Deleted ${many}.` : `Deleted “${col.name}”.`, { label: 'Undo', run: undo });
+        } },
+      ]),
     ]);
   }
 
   function rowMenu(anchor, r) {
-    const { id } = view.rows[r];
+    const { id, n } = view.rows[r];
+    const index = allRows().findIndex((x) => x.id === id);
+    const s = selection();
+    const chosen = s && s.wholeRows && r >= s.r1 && r <= s.r2 ? view.rows.slice(s.r1, s.r2 + 1) : [view.rows[r]];
+    const many = plural(chosen.length, 'row');
     openMenu(anchor, [
-      { label: 'Insert row above', run: () => commit(insertRows(r, 1)) },
-      { label: 'Insert row below', run: () => commit(insertRows(r + 1, 1)) },
+      { label: 'Insert row above', run: () => commit(insertRows(index, 1)) },
+      { label: 'Insert row below', run: () => commit(insertRows(index + 1, 1)) },
+      { label: `Resize ${many}`, run: () => openSizeDialog('row', chosen) },
       '-',
-      { label: 'Delete row', danger: true, run: () => {
-        commit([patch('row', id, { ...data.row.get(id), deleted: true })]);
-        toast(`Deleted row ${r + 1}.`, { label: 'Undo', run: undo });
+      { label: `Delete ${many}`, danger: true, run: () => {
+        commit(chosen.map((row) => patch('row', row.id, { ...data.row.get(row.id), deleted: true })));
+        toast(chosen.length > 1 ? `Deleted ${many}.` : `Deleted row ${n}.`, { label: 'Undo', run: undo });
       } },
     ]);
+  }
+
+  /* ---------- panels: columns, filters, colours ---------- */
+
+  let panelOpener = null;
+
+  function openPanel(anchor, opener, ...content) {
+    closeEditor(true);
+    closeMenu();
+    const panel = $('panel');
+    panel.replaceChildren(...content.filter(Boolean));
+    place(panel, anchor);
+    panelOpener = opener;
+    // On a touch screen, focusing a field would bring up the keyboard over the panel.
+    if (!matchMedia('(pointer: coarse)').matches) panel.querySelector('input:not([type="color"]), button')?.focus();
+  }
+
+  function closePanel(refocus) {
+    if ($('panel').hidden) return;
+    $('panel').hidden = true;
+    if (refocus && panelOpener?.isConnected) panelOpener.focus();
+    panelOpener = null;
+  }
+
+  const checkRow = (label, checked, onchange, note) => {
+    const box = el('input', { type: 'checkbox', checked, onchange: () => onchange(box.checked) });
+    return el('label', { class: 'check' }, box, label, note == null ? null : el('small', {}, String(note)));
+  };
+
+  function hideColumns(cols) {
+    personal.hidden = [...new Set([...personal.hidden, ...cols.map((col) => base(col.id))])];
+    applyView();
+    toast(cols.length > 1 ? `${cols.length} columns hidden for you.` : `“${cols[0].name}” is hidden for you.`, {
+      label: 'Undo', run: () => { personal.hidden = personal.hidden.filter((id) => !cols.some((col) => base(col.id) === id)); applyView(); },
+    });
+  }
+
+  function showAllColumns() {
+    personal.hidden = [];
+    applyView();
+  }
+
+  function openColumns(opener) {
+    const rows = allCols().map((col) => checkRow(col.name, !personal.hidden.includes(base(col.id)), (on) => {
+      personal.hidden = on ? personal.hidden.filter((id) => id !== base(col.id)) : [...personal.hidden, base(col.id)];
+      applyView();
+    }));
+    openPanel(opener.getBoundingClientRect(), opener,
+      el('h2', {}, 'Columns to show'),
+      el('p', { class: 'hint' }, 'This only changes your own view.'),
+      el('div', { class: 'checks' }, ...rows),
+      el('div', { class: 'panel-foot' }, el('button', { type: 'button', class: 'btn quiet', onclick: () => { showAllColumns(); closePanel(true); } }, 'Show all')));
+  }
+
+  function openFilter(anchor, col, opener = null) {
+    const id = col.id;
+    const counts = new Map();
+    for (const row of allRows()) {
+      const text = data.cell.get(`${row.id}:${id}`) || '';
+      counts.set(text, (counts.get(text) || 0) + 1);
+    }
+    const order = new Map(col.options.map((o, i) => [o.label, i]));
+    const compare = compareText(col, 1);
+    const values = [...counts.keys()].sort((a, b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity) || compare(a, b));
+    for (const v of filterFor(col).values) if (!counts.has(v)) values.push(v);
+
+    const now = () => filterFor(col);
+    const update = (part) => setFilter(col, { ...now(), ...part });
+    const ticked = (v) => (now().mode === 'only') === now().values.includes(v);
+    const list = el('div', { class: 'checks', role: 'group', 'aria-label': 'Values' });
+    const drawList = () => list.replaceChildren(...values.slice(0, MAX_VALUES).map((v) => {
+      const option = v && findOption(col, v);
+      return checkRow(option ? chip(option) : el('span', { class: v ? null : 'faint' }, v || 'Blank'), ticked(v), (on) => {
+        const { mode, values: chosen } = now();
+        const add = (mode === 'only') === on;
+        update({ values: add ? [...chosen, v] : chosen.filter((x) => x !== v) });
+      }, counts.get(v) || 0);
+    }));
+    drawList();
+    const bulk = (label, mode) => el('button', { type: 'button', class: 'btn quiet', onclick: () => { update({ mode, values: [] }); drawList(); } }, label);
+
+    const field = (label, type, key) => {
+      const input = el('input', { type, oninput: () => update({ [key]: input.value }) });
+      input.value = now()[key];
+      return el('label', { class: 'field' }, el('span', {}, label), input);
+    };
+    openPanel(anchor, opener,
+      el('h2', {}, `Filter “${col.name}”`),
+      isDateColumn(col.name)
+        ? el('div', { class: 'pair' }, field('From', 'date', 'from'), field('To', 'date', 'to'))
+        : field('Contains', 'text', 'text'),
+      el('div', { class: 'bulk' }, bulk('Tick all', 'hide'), bulk('Untick all', 'only')),
+      list,
+      values.length > MAX_VALUES ? el('p', { class: 'hint' }, `Listing the first ${MAX_VALUES} values.`) : null,
+      el('div', { class: 'panel-foot' },
+        el('button', { type: 'button', class: 'btn quiet', onclick: () => { closePanel(true); setFilter(col, { text: '', from: '', to: '', mode: 'hide', values: [] }); } }, 'Clear filter'),
+        el('button', { type: 'button', class: 'btn', onclick: () => closePanel(true) }, 'Done')));
+  }
+
+  const SWATCHES = {
+    color: [['Grey', '#5b6862'], ['Red', '#b3261e'], ['Orange', '#b4540a'], ['Olive', '#7a6400'], ['Green', '#12694a'],
+      ['Teal', '#0b6b72'], ['Blue', '#1f5fa8'], ['Purple', '#6a3fb5'], ['Pink', '#a8327a'], ['White', '#ffffff']],
+    fill: [['Light grey', '#eceff0'], ['Light red', '#fbdcd7'], ['Light orange', '#fde3c8'], ['Light yellow', '#fdf0b8'], ['Light green', '#d6efdf'],
+      ['Light teal', '#d0eef0'], ['Light blue', '#d8e8fb'], ['Light purple', '#e8dff8'], ['Light pink', '#f9dcec'], ['Grey', '#b9c2be'],
+      ['Red', '#ef9a8e'], ['Orange', '#f7bd80'], ['Yellow', '#f6d95e'], ['Green', '#8fd3a8'], ['Teal', '#7fcfd4'],
+      ['Blue', '#93bff0'], ['Purple', '#bfa6ec'], ['Pink', '#eda3cb'], ['Dark green', '#12694a'], ['Black', '#1b2420']],
+  };
+
+  function openColors(opener) {
+    const kind = opener.dataset.color;
+    const now = activeLook()?.[kind] || '';
+    const pick = (value) => { closePanel(); format({ [kind]: value }); markActive(true); };
+    const custom = el('input', { type: 'color', onchange: () => pick(custom.value) });
+    custom.value = now || (kind === 'fill' ? '#ffffff' : '#1b2420');
+    openPanel(opener.getBoundingClientRect(), opener,
+      el('button', { type: 'button', class: 'btn quiet reset', onclick: () => pick('') }, kind === 'fill' ? 'No fill' : 'Default colour'),
+      el('div', { class: 'swatches' }, ...SWATCHES[kind].map(([name, hex]) => {
+        const b = el('button', { type: 'button', title: name, 'aria-label': name, 'aria-pressed': String(hex === now), onclick: () => pick(hex) });
+        b.style.backgroundColor = hex;
+        return b;
+      })),
+      el('label', { class: 'custom' }, custom, 'Other colour'));
+  }
+
+  /* ---------- size dialog ---------- */
+
+  let sizeTarget = null; // { kind, items }
+
+  function openSizeDialog(kind, items) {
+    sizeTarget = { kind, items };
+    const isRow = kind === 'row';
+    $('sizeHeading').textContent = isRow ? 'Row height' : 'Column width';
+    $('sizeValue').min = isRow ? MIN_HEIGHT : MIN_WIDTH;
+    $('sizeValue').max = isRow ? MAX_HEIGHT : MAX_WIDTH;
+    $('sizeValue').value = isRow ? (items[0].height ?? '') : items[0].width;
+    $('sizeDialog').showModal();
+    $('sizeValue').select();
+  }
+
+  function resize(kind, items, size) {
+    commit(items.map(({ id }) => patch(kind, id, kind === 'row'
+      ? { ...data.row.get(id), height: size && clamp(Math.round(size), MIN_HEIGHT, MAX_HEIGHT) }
+      : { ...data.column.get(id), width: clamp(Math.round(size || 180), MIN_WIDTH, MAX_WIDTH) })));
   }
 
   /* ---------- column dialog ---------- */
@@ -925,7 +1449,8 @@
     return row;
   }
 
-  function openColumnDialog(id, index = view.cols.length) {
+  /** `index` counts all columns of the month, including hidden ones. */
+  function openColumnDialog(id, index = allCols().length) {
     const col = id && data.column.get(id);
     dialogTarget = { id, index };
     $('columnHeading').textContent = col ? 'Edit column' : 'Add a column';
@@ -964,12 +1489,15 @@
       commit(patches);
       return;
     }
-    const { slots, patches } = openSlots('column', view.cols, clamp(index, 0, view.cols.length), 1);
+    const every = allCols();
+    const { slots, patches } = openSlots('column', every, clamp(index, 0, every.length), 1);
     const colId = newId();
     commit([
       ...patches,
-      patch('column', colId, { name: name || `Column ${view.cols.length + 1}`, width: 180, options, position: slots[0], deleted: false }),
-      ...(view.rows.length ? [] : insertRows(0, NEW_SHEET_ROWS)),
+      patch('column', colId, {
+        month: shown, name: name || `Column ${every.length + 1}`, width: 180, options, position: slots[0], deleted: false, format: {},
+      }),
+      ...(allRows().length ? [] : insertRows(0, NEW_SHEET_ROWS)),
     ]);
     moveTo(0, view.colAt.get(colId));
   }
@@ -993,7 +1521,7 @@
       await checkAccess();
       $('signInDialog').close();
       sendError = '';
-      if (loaded) restoreUnsent(); else await pull();
+      if (isLoaded()) restoreUnsent(); else await pull();
       render();
     } finally {
       $('signInSubmit').disabled = false;
@@ -1011,20 +1539,57 @@
 
   /* ---------- events ---------- */
 
+  // Press and drag to select several cells. A plain click opens the cell.
+  let dragFrom = null;
+  let dragged = false;
+
+  $('grid').addEventListener('mousedown', (e) => {
+    const td = e.target.closest('td.cell');
+    if (!td || e.button !== 0 || e.target.matches('.cell-input')) return;
+    e.preventDefault();
+    const r = Number(td.dataset.r);
+    const c = Number(td.dataset.c);
+    dragged = e.shiftKey;
+    if (e.shiftKey && active) extendTo(r, c); else moveTo(r, c);
+    dragFrom = { r, c };
+  });
+  $('grid').addEventListener('mouseover', (e) => {
+    const td = dragFrom && e.buttons === 1 && e.target.closest('td.cell');
+    if (!td) return;
+    const r = Number(td.dataset.r);
+    const c = Number(td.dataset.c);
+    if (!dragged && r === dragFrom.r && c === dragFrom.c) return;
+    dragged = true;
+    extendTo(r, c);
+  });
+  document.addEventListener('mouseup', () => { dragFrom = null; });
+
   $('grid').addEventListener('click', (e) => {
     const td = e.target.closest('td.cell');
     if (td) {
+      if (dragged) { dragged = false; return; }
       const r = Number(td.dataset.r);
       const c = Number(td.dataset.c);
       if (!canEdit()) moveTo(r, c);
       else if (editor?.td !== td) openEditor(r, c);
       return;
     }
-    if (!canEdit()) return;
     const colBtn = e.target.closest('.col-btn');
-    if (colBtn) return columnMenu(colBtn, Number(colBtn.parentElement.dataset.c));
     const rowBtn = e.target.closest('.gutter button');
-    if (rowBtn) rowMenu(rowBtn, rowBtn.closest('tr').sectionRowIndex);
+    if (!colBtn && !rowBtn) return;
+    const s = selection();
+    const last = { r: view.rows.length - 1, c: view.cols.length - 1 };
+    if (colBtn) {
+      const c = Number(colBtn.parentElement.dataset.c);
+      if (e.shiftKey && active) return select(0, where().c, last.r, c);
+      if (!(s?.wholeCols && c >= s.c1 && c <= s.c2)) select(0, c, last.r, c);
+      columnMenu(colBtn, c);
+    } else {
+      const r = Number(rowBtn.parentElement.dataset.r);
+      if (e.shiftKey && active) return select(where().r, 0, r, last.c);
+      if (!(s?.wholeRows && r >= s.r1 && r <= s.r2)) select(r, 0, r, last.c);
+      rowMenu(rowBtn, r);
+    }
   });
 
   $('grid').addEventListener('focusin', (e) => {
@@ -1038,13 +1603,17 @@
     const { r, c } = where();
     const mod = e.ctrlKey || e.metaKey;
     const page = Math.max(1, Math.floor($('scroller').clientHeight / e.target.offsetHeight) - 2);
+    // With Shift held, the far corner of the selection moves and the active cell stays.
+    const from = e.shiftKey && head ? { r: view.rowAt.get(head.row), c: view.colAt.get(head.col) } : { r, c };
     const go = {
-      ArrowUp: [mod ? 0 : r - 1, c], ArrowDown: [mod ? Infinity : r + 1, c],
-      ArrowLeft: [r, mod ? 0 : c - 1], ArrowRight: [r, mod ? Infinity : c + 1],
-      Home: [mod ? 0 : r, 0], End: [mod ? Infinity : r, Infinity],
-      PageUp: [r - page, c], PageDown: [r + page, c],
+      ArrowUp: [mod ? 0 : from.r - 1, from.c], ArrowDown: [mod ? Infinity : from.r + 1, from.c],
+      ArrowLeft: [from.r, mod ? 0 : from.c - 1], ArrowRight: [from.r, mod ? Infinity : from.c + 1],
+      Home: [mod ? 0 : from.r, 0], End: [mod ? Infinity : from.r, Infinity],
+      PageUp: [from.r - page, from.c], PageDown: [from.r + page, from.c],
     }[e.key];
-    if (go) { e.preventDefault(); return moveTo(...go); }
+    if (go) { e.preventDefault(); return e.shiftKey ? extendTo(...go) : moveTo(...go); }
+    if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); return select(0, 0, view.rows.length - 1, view.cols.length - 1); }
+    if (e.key === 'Escape' && head) return moveTo(r, c);
     if (e.key === 'Tab') {
       const n = r * view.cols.length + c + (e.shiftKey ? -1 : 1);
       if (n < 0 || n >= view.rows.length * view.cols.length) return; // let focus leave the grid
@@ -1053,35 +1622,49 @@
     }
     if (!canEdit() || mod || e.altKey) return;
     if (['Enter', 'F2', ' '].includes(e.key)) { e.preventDefault(); openEditor(r, c); }
-    else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); commit([patch('cell', cellId(r, c), '')]); }
+    else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); commit(eachSelected((row, col) => patch('cell', `${row}:${col.id}`, ''))); }
     else if (e.key === 'Process') openEditor(r, c, ''); // an input method is about to compose text
     else if (e.key.length === 1) { e.preventDefault(); openEditor(r, c, e.key); }
   });
 
-  // Resizing: drag the edge of a column header.
+  // Resizing: drag the edge of a column header or row number. All selected ones follow.
   $('grid').addEventListener('pointerdown', (e) => {
-    const grip = e.target.closest('.grip');
+    const grip = e.target.closest('.grip, .row-grip');
     if (!grip) return;
     e.preventDefault();
-    const col = view.cols[Number(grip.parentElement.dataset.c)];
-    const before = col.width;
-    const startX = e.clientX;
+    const isRow = grip.classList.contains('row-grip');
+    const at = Number(isRow ? grip.parentElement.dataset.r : grip.parentElement.dataset.c);
+    const s = selection();
+    const list = isRow ? view.rows : view.cols;
+    const [whole, first, last] = isRow ? [s?.wholeRows, s?.r1, s?.r2] : [s?.wholeCols, s?.c1, s?.c2];
+    const items = whole && at >= first && at <= last ? list.slice(first, last + 1) : [list[at]];
+    const before = isRow ? grip.parentElement.offsetHeight : list[at].width;
+    const start = isRow ? e.clientY : e.clientX;
+    let size = before;
     resizing = true;
     grip.setPointerCapture(e.pointerId);
     grip.classList.add('dragging');
-    const onMove = (ev) => { col.width = clamp(Math.round(before + ev.clientX - startX), MIN_WIDTH, MAX_WIDTH); sizeColumns(); };
+    const onMove = (ev) => {
+      const wanted = before + (isRow ? ev.clientY : ev.clientX) - start;
+      size = isRow ? clamp(wanted, MIN_HEIGHT, MAX_HEIGHT) : clamp(wanted, MIN_WIDTH, MAX_WIDTH);
+      if (isRow) for (const row of items) $('grid').tBodies[0].rows[view.rowAt.get(row.id)].style.setProperty('--row', `${size}px`);
+      else { for (const col of items) col.width = size; sizeColumns(); }
+    };
     grip.addEventListener('pointermove', onMove);
     grip.addEventListener('lostpointercapture', () => {
       grip.removeEventListener('pointermove', onMove);
       grip.classList.remove('dragging');
       resizing = false;
-      commit([patch('column', col.id, { ...data.column.get(col.id), width: col.width })]);
+      if (size !== before) resize(isRow ? 'row' : 'column', items, size);
     }, { once: true });
   });
 
+  let reopening = null;
   document.addEventListener('pointerdown', (e) => {
     if (editor && !editor.td.contains(e.target) && !$('picker').contains(e.target)) closeEditor(true);
     if (!$('menu').contains(e.target)) closeMenu();
+    reopening = panelOpener?.contains(e.target) ? panelOpener : null; // a second click on its button closes a panel
+    if (!$('panel').contains(e.target)) closePanel();
   }, true);
   $('picker').addEventListener('mousedown', (e) => e.preventDefault()); // keep the cursor in the cell
 
@@ -1099,6 +1682,7 @@
   }, { passive: true });
   addEventListener('resize', () => {
     closeMenu();
+    if (!matchMedia('(pointer: coarse)').matches) closePanel(); // on a phone this is the keyboard opening
     if (view.cols.length) sizeColumns();
     if (editor) placePicker();
   });
@@ -1114,38 +1698,67 @@
   });
 
   document.addEventListener('keydown', (e) => {
+    if ($('panel').hidden) return;
+    if (e.key === 'Escape' || (e.key === 'Enter' && e.target.matches('#panel input'))) { e.preventDefault(); closePanel(true); }
+  });
+
+  document.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || document.querySelector('dialog[open]')) return;
     const pressed = e.key.toLowerCase();
     if (pressed === 's' && canEdit()) { e.preventDefault(); closeEditor(true); return; } // it saves by itself
     if (e.target.matches('input')) return; // typing: leave undo to the text field
     if (pressed === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
     else if (pressed === 'y') { e.preventDefault(); redo(); }
+    else if (['b', 'i', 'u'].includes(pressed) && canEdit()) { e.preventDefault(); toggleLook(pressed); }
+    else if (pressed === '\\' && canEdit()) { e.preventDefault(); format(PLAIN); }
   });
 
-  const onActiveCell = () => active && !editor && document.activeElement?.matches('td.cell.on');
+  const onCells = () => active && !editor && !document.activeElement?.closest('input, dialog, #panel, #menu');
+  let clipboard = null; // what was last copied here, with formatting
 
-  document.addEventListener('copy', (e) => {
-    if (!onActiveCell() || String(getSelection())) return;
+  function copy(e) {
+    const s = selection();
+    const cells = [];
+    for (let r = s.r1; r <= s.r2; r++) {
+      const line = [];
+      for (let c = s.c1; c <= s.c2; c++) line.push({ text: cellText(r, c), look: lookOf(view.rows[r].id, view.cols[c]) });
+      cells.push(line);
+    }
+    clipboard = { cells, text: cells.map((line) => line.map((x) => x.text).join('\t')).join('\n') };
     e.preventDefault();
-    const { r, c } = where();
-    e.clipboardData.setData('text/plain', cellText(r, c));
+    e.clipboardData.setData('text/plain', clipboard.text);
+  }
+
+  document.addEventListener('copy', (e) => { if (onCells()) copy(e); });
+  document.addEventListener('cut', (e) => {
+    if (!onCells() || !canEdit()) return;
+    copy(e);
+    commit(eachSelected((row, col) => patch('cell', `${row}:${col.id}`, '')));
   });
 
   document.addEventListener('paste', (e) => {
-    if (!onActiveCell() || !canEdit()) return;
+    if (!onCells() || !canEdit()) return;
     e.preventDefault();
-    const block = e.clipboardData.getData('text').replace(/\r?\n$/, '').split(/\r?\n/).map((line) => line.split('\t'));
-    const { r, c } = where();
-    const missing = Math.max(0, r + block.length - view.rows.length);
-    const added = insertRows(view.rows.length, missing);
+    const text = e.clipboardData.getData('text').replace(/\r\n?/g, '\n');
+    const own = clipboard?.text === text ? clipboard.cells : null; // copied from this sheet: bring the formatting too
+    let block = own || text.replace(/\n$/, '').split('\n').map((line) => line.split('\t').map((t) => ({ text: t })));
+    const s = selection();
+    if (s.many && block.length === 1 && block[0].length === 1) { // one value fills the whole selection
+      block = Array.from({ length: s.r2 - s.r1 + 1 }, () => Array(s.c2 - s.c1 + 1).fill(block[0][0]));
+    }
+    const missing = Math.max(0, s.r1 + block.length - view.rows.length);
+    const added = insertRows(allRows().length, missing);
     const rowIds = [...view.rows.map((row) => row.id), ...added.slice(added.length - missing).map((p) => p.id)];
-    commit([
-      ...added,
-      ...block.flatMap((cells, dr) => cells
-        .map((text, dc) => view.cols[c + dc] && cellPatch(rowIds[r + dr], view.cols[c + dc], text))
-        .filter(Boolean)),
-    ]);
-    markActive(true);
+    const patches = [...added];
+    block.forEach((line, dr) => line.forEach((cell, dc) => {
+      const col = view.cols[s.c1 + dc];
+      if (!col) return;
+      patches.push(cellPatch(rowIds[s.r1 + dr], col, cell.text));
+      if (cell.look) patches.push(lookPatch(rowIds[s.r1 + dr], col.id, cell.look));
+    }));
+    commit(patches);
+    const last = [Math.min(view.rows.length, s.r1 + block.length) - 1, Math.min(view.cols.length, s.c1 + block[0].length) - 1];
+    select(s.r1, s.c1, ...last);
   });
 
   $('titleInput').addEventListener('change', (e) => {
@@ -1156,8 +1769,38 @@
 
   $('undoBtn').addEventListener('click', undo);
   $('redoBtn').addEventListener('click', redo);
-  $('emptyBtn').addEventListener('click', () => openColumnDialog(null));
-  $('addRowsBtn').addEventListener('click', () => commit(insertRows(view.rows.length, 20)));
+  $('emptyBtn').addEventListener('click', () => { if (allCols().length) showAllColumns(); else openColumnDialog(null); });
+  $('addRowsBtn').addEventListener('click', () => commit(insertRows(allRows().length, 20)));
+
+  // The toolbar leaves the selection alone, so several settings can be applied in a row.
+  $('tools').addEventListener('mousedown', (e) => { if (!e.target.matches('input')) e.preventDefault(); });
+  $('tools').addEventListener('click', (e) => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    const { look, size, color } = button.dataset;
+    const wasOpen = reopening === button;
+    reopening = null;
+    if (look) {
+      const [k, v] = look.split(':');
+      if (k === 'clear') format(PLAIN); else if (v) format({ [k]: v }); else toggleLook(k);
+    } else if (size) setSize((activeLook()?.size ?? PLAIN.size) + Number(size));
+    else if (wasOpen) return;
+    else if (color) openColors(button);
+    else if (button.id === 'columnsBtn') openColumns(button);
+    else if (button.id === 'filterBtn') {
+      openMenu(button, allCols().map((col) => ({ label: col.name, run: () => openFilter(button.getBoundingClientRect(), col, button) })));
+    }
+  });
+  $('sizeInput').addEventListener('change', (e) => setSize(parseFloat(e.target.value)));
+  $('sizeInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); markActive(true); }
+  });
+  $('search').addEventListener('input', (e) => { search = e.target.value; applyView(); });
+
+  $('sizeForm').addEventListener('submit', () => {
+    const size = parseFloat($('sizeValue').value);
+    resize(sizeTarget.kind, sizeTarget.items, Number.isFinite(size) ? size : null);
+  });
   $('addOptionBtn').addEventListener('click', () => addOptionRow());
   $('shareBtn').addEventListener('click', async () => {
     const link = location.origin + location.pathname;

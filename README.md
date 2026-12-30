@@ -4,6 +4,10 @@ A shared online sheet. Each column has its own dropdown options, and every cell
 takes either an option from the list or anything you type. Changes show up live
 for everyone who has the page open. Columns with "date" in their name open a calendar.
 
+Every month has its own sheet, shown as tabs along the bottom. When a new month
+begins, its sheet is created with the previous month's columns and empty cells.
+
+- **Filtering, sorting and hiding columns** only change your own view.
 - **Viewing:** anyone with the link.
 - **Editing:** only people listed as editors, after signing in.
 
@@ -27,6 +31,8 @@ not in this repository.
    (`sb_secret_…`) in this repository.
 6. In this repository, open **Settings > Pages**, choose **Deploy from a branch**,
    then `main` and `/ (root)`.
+
+After updating to a newer version, run `setup.sql` again. It keeps all your data.
 
 To let someone else edit, repeat steps 3 and 4 with their email. To take access
 away:
